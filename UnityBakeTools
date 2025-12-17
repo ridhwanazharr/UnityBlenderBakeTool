@@ -1,0 +1,415 @@
+bl_info = {
+    "name": "Unity Atlas Bake",
+    "author": "Ridhwan Azhar",
+    "version": (2, 5, 0),
+    "blender": (5, 0, 0),
+    "location": "View3D > Sidebar > Bake Tools",
+    "description": "Unity atlas baker with per-map resolution & format",
+    "category": "Object",
+}
+
+import bpy
+import numpy as np
+import os
+
+# ---------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------
+
+def create_image(name, size, alpha=True):
+    img = bpy.data.images.get(name)
+    if img:
+        img.scale(size, size)
+        img.alpha_mode = 'STRAIGHT'
+        return img
+    return bpy.data.images.new(
+        name=name,
+        width=size,
+        height=size,
+        alpha=alpha,
+        float_buffer=False
+    )
+
+def save_image(img, folder, filename, fmt):
+    img.filepath_raw = os.path.join(folder, filename)
+    img.file_format = fmt
+    img.save()
+
+def ensure_image_node(mat, image):
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    img_node = nodes.new("ShaderNodeTexImage")
+    img_node.image = image
+    nodes.active = img_node
+    return img_node
+
+def store_links(mat):
+    return [(l.from_socket, l.to_socket) for l in mat.node_tree.links]
+
+def restore_links(mat, links):
+    mat.node_tree.links.clear()
+    for f, t in links:
+        mat.node_tree.links.new(f, t)
+
+def force_pure_diffuse(mat):
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+
+    output = next((n for n in nodes if n.type == 'OUTPUT_MATERIAL'), None)
+    principled = next((n for n in nodes if n.type == 'BSDF_PRINCIPLED'), None)
+
+    if not output or not principled:
+        return None
+
+    snapshot = {
+        "links": [],
+        "nodes": []
+    }
+
+    # Save links to output
+    for l in output.inputs['Surface'].links:
+        snapshot["links"].append((l.from_socket, output.inputs['Surface']))
+        links.remove(l)
+
+    # Create Diffuse BSDF
+    diffuse = nodes.new('ShaderNodeBsdfDiffuse')
+
+    # Base Color → Diffuse Color
+    if principled.inputs['Base Color'].links:
+        links.new(principled.inputs['Base Color'].links[0].from_socket, diffuse.inputs['Color'])
+    else:
+        diffuse.inputs['Color'].default_value = principled.inputs['Base Color'].default_value
+
+    links.new(diffuse.outputs['BSDF'], output.inputs['Surface'])
+
+    snapshot["nodes"].append(diffuse)
+    return snapshot
+
+def restore_diffuse(mat, snapshot):
+    if not snapshot:
+        return
+
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    output = next((n for n in nodes if n.type == 'OUTPUT_MATERIAL'), None)
+
+    # Remove temporary diffuse
+    for n in snapshot["nodes"]:
+        try:
+            nodes.remove(n)
+        except RuntimeError:
+            pass
+
+    # Restore original links
+    for from_socket, to_socket in snapshot["links"]:
+        try:
+            links.new(from_socket, to_socket)
+        except RuntimeError:
+            pass
+
+
+# ---------------------------------------------------------
+# Metallic → Emit bake
+# ---------------------------------------------------------
+
+def metallic_to_emit(mat):
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+
+    bsdf = next((n for n in nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    out = next((n for n in nodes if n.type == 'OUTPUT_MATERIAL'), None)
+    if not bsdf or not out:
+        return None
+
+    emit = nodes.new("ShaderNodeEmission")
+
+    if bsdf.inputs["Metallic"].links:
+        links.new(bsdf.inputs["Metallic"].links[0].from_socket, emit.inputs["Color"])
+    else:
+        v = bsdf.inputs["Metallic"].default_value
+        emit.inputs["Color"].default_value = (v, v, v, 1)
+
+    links.new(emit.outputs["Emission"], out.inputs["Surface"])
+    return emit
+
+# ---------------------------------------------------------
+# Baking
+# ---------------------------------------------------------
+
+def bake(obj, bake_type, image, margin):
+    scene = bpy.context.scene
+    backups = {}
+    emit_nodes = []
+    diffuse_nodes = []
+
+    for slot in obj.material_slots:
+        mat = slot.material
+        if not mat:
+            continue
+
+        backups[mat] = store_links(mat)
+        ensure_image_node(mat, image)
+
+        if bake_type == 'DIFFUSE':
+            diffuse_nodes.append((mat, force_pure_diffuse(mat)))
+
+        elif bake_type == 'METALLIC':
+            emit_nodes.append((mat, metallic_to_emit(mat)))
+
+    scene.render.engine = 'CYCLES'
+    scene.render.bake.margin = margin
+
+    if bake_type == 'NORMAL':
+        bpy.ops.object.bake(type='NORMAL')
+
+    elif bake_type == 'ROUGHNESS':
+        bpy.ops.object.bake(type='ROUGHNESS')
+
+    elif bake_type == 'METALLIC':
+        bpy.ops.object.bake(type='EMIT')
+
+    else:  # DIFFUSE
+        scene.render.bake.use_pass_color = True
+        scene.render.bake.use_pass_direct = False
+        scene.render.bake.use_pass_indirect = False
+        bpy.ops.object.bake(type='DIFFUSE')
+
+    # Restore original materials
+    for mat, links in backups.items():
+        restore_links(mat, links)
+
+    for mat, emit in emit_nodes:
+        if emit:
+            mat.node_tree.nodes.remove(emit)
+
+    for mat, diff in diffuse_nodes:
+        restore_diffuse(mat, diff)
+
+# ---------------------------------------------------------
+# Unity Mask Packing
+# ---------------------------------------------------------
+
+def pack_mask(metallic, roughness, size, name):
+    mask = create_image(name, size, alpha=True)
+    s = bpy.context.scene
+    m = np.array(metallic.pixels[:])
+    r = np.array(roughness.pixels[:])
+    out = np.zeros_like(m)
+
+    for i in range(0, len(out), 4):
+        out[i]     = m[i]         # R = Metallic
+        out[i + 3] = (1.0 - r[i]) if s.invert_roughness else r[i]   # A = Smoothness
+
+    mask.pixels = out.tolist()
+    return mask
+
+# ---------------------------------------------------------
+# Material Creation
+# ---------------------------------------------------------
+
+def create_baked_material(name, albedo, normal, metallic=None, roughness=None, mask=None):
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+
+    out = nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    t_alb = nodes.new("ShaderNodeTexImage")
+    t_alb.image = albedo
+    links.new(t_alb.outputs["Color"], bsdf.inputs["Base Color"])
+
+    t_nrm = nodes.new("ShaderNodeTexImage")
+    t_nrm.image = normal
+    t_nrm.image.colorspace_settings.name = 'Non-Color'
+    nrm = nodes.new("ShaderNodeNormalMap")
+    links.new(t_nrm.outputs["Color"], nrm.inputs["Color"])
+    links.new(nrm.outputs["Normal"], bsdf.inputs["Normal"])
+
+    if mask:
+        t_mask = nodes.new("ShaderNodeTexImage")
+        t_mask.image = mask
+        t_mask.image.colorspace_settings.name = 'Non-Color'
+        sep = nodes.new("ShaderNodeSeparateColor")
+        links.new(t_mask.outputs["Color"], sep.inputs["Color"])
+        links.new(sep.outputs["Red"], bsdf.inputs["Metallic"])
+        links.new(t_mask.outputs['Alpha'], bsdf.inputs['Roughness'])
+    else:
+        if metallic:
+            tm = nodes.new("ShaderNodeTexImage")
+            tm.image = metallic
+            tm.image.colorspace_settings.name = 'Non-Color'
+            links.new(tm.outputs["Color"], bsdf.inputs["Metallic"])
+        if roughness:
+            tr = nodes.new("ShaderNodeTexImage")
+            tr.image = roughness
+            tr.image.colorspace_settings.name = 'Non-Color'
+            links.new(tr.outputs["Color"], bsdf.inputs["Roughness"])
+
+    return mat
+
+# ---------------------------------------------------------
+# Operator
+# ---------------------------------------------------------
+
+class OBJECT_OT_unity_atlas_bake(bpy.types.Operator):
+    bl_idname = "object.unity_atlas_bake"
+    bl_label = "Bake Unity Atlas"
+
+    def execute(self, context):
+        s = context.scene
+        obj = context.active_object
+        wm = context.window_manager
+        scene = context.scene
+        scene.render.engine = 'CYCLES'
+        scene.cycles.samples = scene.render_samples
+        scene.cycles.use_denoising = False
+        scene.cycles.max_bounces = 0
+
+        if not obj or obj.type != 'MESH':
+            self.report({'ERROR'}, "Select a mesh")
+            return {'CANCELLED'}
+
+        out = bpy.path.abspath(s.output_path)
+        if not os.path.isdir(out):
+            self.report({'ERROR'}, "Invalid output path")
+            return {'CANCELLED'}
+        
+
+        base = obj.name
+
+        alb = create_image(f"{base}_Albedo", s.res_albedo, False)
+        nrm = create_image(f"{base}_Normal", s.res_normal, False)
+        met = create_image(f"{base}_Metallic", s.res_metallic)
+        rou = create_image(f"{base}_Roughness", s.res_roughness)
+
+        wm.progress_begin(0, 4)
+        bake(obj, 'DIFFUSE', alb, s.bake_margin); wm.progress_update(1)
+        bake(obj, 'NORMAL', nrm, s.bake_margin); wm.progress_update(2)
+        bake(obj, 'METALLIC', met, s.bake_margin); wm.progress_update(3)
+        bake(obj, 'ROUGHNESS', rou, s.bake_margin); wm.progress_update(4)
+        wm.progress_end()
+
+        save_image(alb, out, f"{base}_Albedo.{s.fmt_albedo.lower()}", s.fmt_albedo)
+        save_image(nrm, out, f"{base}_Normal.{s.fmt_normal.lower()}", s.fmt_normal)
+
+        if s.invert_roughness:
+            px = list(rou.pixels[:])
+            for i in range(0, len(px), 4):
+                px[i] = 1.0 - px[i]
+                px[i + 1] = 1.0 - px[i + 1]
+                px[i + 2] = 1.0 - px[i + 2]
+            rou.pixels = px
+
+        #Masking
+        mask = None
+        if s.pack_mask:
+            mask = pack_mask(met, rou, s.res_mask, f"{base}_Mask")
+            save_image(mask, out, f"{base}_Mask.png", 'PNG')
+        else:
+            sr_name = "Smoothness" if s.invert_roughness else "Roughness"
+            save_image(met, out, f"{base}_Metallic.{s.fmt_metallic.lower()}", s.fmt_metallic)
+            save_image(rou, out, f"{base}_{sr_name}.{s.fmt_roughness.lower()}", s.fmt_roughness)
+
+        if s.assign_material:
+            mat = create_baked_material(
+                f"{base}_Baked",
+                alb, nrm,
+                None if mask else met,
+                None if mask else rou,
+                mask
+            )
+            obj.data.materials.clear()
+            obj.data.materials.append(mat)
+
+        self.report({'INFO'}, "Unity Atlas Bake Complete")
+        return {'FINISHED'}
+
+# ---------------------------------------------------------
+# UI
+# ---------------------------------------------------------
+
+class VIEW3D_PT_unity_atlas_bake(bpy.types.Panel):
+    bl_label = "Unity Atlas Bake"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Bake Tools"
+
+    def draw(self, context):
+        s = context.scene
+        l = self.layout
+
+        l.label(text="Resolution")
+        l.prop(s, "res_albedo")
+        l.prop(s, "res_normal")
+        l.prop(s, "res_metallic")
+        l.prop(s, "res_roughness")
+        l.prop(s, "res_mask")
+
+        l.separator()
+        l.label(text="Formats")
+        l.prop(s, "fmt_albedo")
+        l.prop(s, "fmt_normal")
+
+        if not s.pack_mask:
+            l.prop(s, "fmt_metallic")
+            l.prop(s, "fmt_roughness")
+
+        l.separator()
+        l.prop(s, "invert_roughness", text="Invert Roughness (Smoothness)")
+        l.prop(s, "pack_mask")
+        l.prop(s, "assign_material")
+        l.separator()
+        l.label(text="Cycles")
+        l.prop(s, "render_samples")
+        l.prop(s, "bake_margin")
+        l.separator()
+        l.prop(s, "output_path")
+        l.operator("object.unity_atlas_bake", icon='RENDER_STILL')
+
+# ---------------------------------------------------------
+# Register
+# ---------------------------------------------------------
+
+def register():
+    bpy.utils.register_class(OBJECT_OT_unity_atlas_bake)
+    bpy.utils.register_class(VIEW3D_PT_unity_atlas_bake)
+
+    res = dict(default=2048, min=512, max=8192)
+    bpy.types.Scene.res_albedo = bpy.props.IntProperty(name="Albedo", **res)
+    bpy.types.Scene.res_normal = bpy.props.IntProperty(name="Normal", **res)
+    bpy.types.Scene.res_metallic = bpy.props.IntProperty(name="Metallic", **res)
+    bpy.types.Scene.res_roughness = bpy.props.IntProperty(name="Roughness", **res)
+    bpy.types.Scene.res_mask = bpy.props.IntProperty(name="Mask", **res)
+
+    fmt = [('PNG', 'PNG', ''), ('JPEG', 'JPEG', '')]
+    bpy.types.Scene.fmt_albedo = bpy.props.EnumProperty(name="Albedo Format", items=fmt, default='JPEG')
+    bpy.types.Scene.fmt_normal = bpy.props.EnumProperty(name="Normal Format", items=fmt, default='JPEG')
+    bpy.types.Scene.fmt_metallic = bpy.props.EnumProperty(name="Metallic Format", items=fmt, default='JPEG')
+    bpy.types.Scene.fmt_roughness = bpy.props.EnumProperty(name="Roughness Format", items=fmt, default='JPEG')
+
+    bpy.types.Scene.invert_roughness = bpy.props.BoolProperty(
+        name="Invert Roughness (Smoothness)",
+        default=True
+    )
+
+    bpy.types.Scene.pack_mask = bpy.props.BoolProperty(name="Pack Unity Mask", default=True)
+    bpy.types.Scene.assign_material = bpy.props.BoolProperty(name="Assign Baked Material", default=True)
+    bpy.types.Scene.bake_margin = bpy.props.IntProperty(name="Bake Margin", default=16, min=0, max=64)
+    bpy.types.Scene.render_samples = bpy.props.IntProperty(
+        name="Render Samples",
+        default=16,
+        min=1,
+        max=4096
+    )
+    bpy.types.Scene.output_path = bpy.props.StringProperty(name="Output Folder", subtype='DIR_PATH')
+
+def unregister():
+    bpy.utils.unregister_class(OBJECT_OT_unity_atlas_bake)
+    bpy.utils.unregister_class(VIEW3D_PT_unity_atlas_bake)
+
+if __name__ == "__main__":
+    register()
